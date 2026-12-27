@@ -1,0 +1,53 @@
+name: CI
+
+# 触发条件：推送到 main 分支、发起 PR 或在 GitHub Actions 页面手动触发
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+# 最小权限原则：仅需要读取仓库内容
+permissions:
+  contents: read
+
+jobs:
+  lint-and-audit:
+    runs-on: macos-latest
+    steps:
+      # 初始化 Homebrew 环境，并将当前仓库自动检出到 Homebrew 的 Taps 目录
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@main
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # 缓存 Homebrew 校验工具所需的 RubyGems（如 RuboCop），加快后续 CI 速度
+      - name: Cache Homebrew Bundler RubyGems
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.set-up-homebrew.outputs.gems-path }}
+          key: ${{ runner.os }}-rubygems-${{ steps.set-up-homebrew.outputs.gems-hash }}
+          restore-keys: ${{ runner.os }}-rubygems-
+
+      # 执行代码风格检查（brew style）与严格规范审计（brew audit）
+      - name: Check style and audit tap
+        shell: bash -euo pipefail {0}
+        run: |
+          # 将仓库名（如 zhzwz/homebrew-tap）转换为 Tap 名（zhzwz/tap）
+          TAP_NAME="${GITHUB_REPOSITORY/\/homebrew-/\/}"
+          TAP_PATH="$(brew --repository)/Library/Taps/${GITHUB_REPOSITORY}"
+          # 查找所有 Formula 和 Cask 定义文件
+          RB_FILES="$(find "${TAP_PATH}/Formula" "${TAP_PATH}/Casks" -maxdepth 2 -name '*.rb' 2>/dev/null || true)"
+
+          if [[ -n "${RB_FILES}" ]]; then
+            # Homebrew 7+ 在非交互环境中审计第三方 Tap 前需先信任
+            brew trust "${TAP_NAME}" || true
+            # 检查 Ruby 风格、工作流语法（actionlint）与 Shell 脚本规范（shellcheck）
+            brew style --display-cop-names "${TAP_NAME}"
+            # 严格审计 Formula / Cask 的字段顺序、描述、校验和等规范
+            brew audit --strict --tap="${TAP_NAME}"
+          else
+            echo "No Formula or Cask .rb files found yet; skipping style and audit."
+          fi
