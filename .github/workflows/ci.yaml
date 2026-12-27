@@ -36,7 +36,7 @@ jobs:
         shell: bash -euo pipefail {0}
         run: |
           # 将仓库名（如 zhzwz/homebrew-tap）转换为 Tap 名（zhzwz/tap）
-          TAP_NAME="${GITHUB_REPOSITORY/\/homebrew-/\/}"
+          TAP_NAME="${GITHUB_REPOSITORY%%/*}/${GITHUB_REPOSITORY#*/homebrew-}"
           TAP_PATH="$(brew --repository)/Library/Taps/${GITHUB_REPOSITORY}"
           # 查找所有 Formula 和 Cask 定义文件
           RB_FILES="$(find "${TAP_PATH}/Formula" "${TAP_PATH}/Casks" -maxdepth 2 -name '*.rb' 2>/dev/null || true)"
