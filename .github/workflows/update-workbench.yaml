@@ -1,0 +1,152 @@
+name: Update Workbench
+
+# 触发条件：每天 UTC 02:17（北京时间 10:17）定时检测，也支持在 Actions 页面手动触发
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+# 默认只读；仅在确认有新版本进入 update 任务时申请写权限
+permissions:
+  contents: read
+
+# 防止定时任务与手动触发并发更新冲突
+concurrency:
+  group: update-workbench
+  cancel-in-progress: false
+
+jobs:
+  # 第一阶段：在轻量 ubuntu runner 上对比版本号，无更新时几秒内结束
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      needs_update: ${{ steps.version.outputs.needs_update }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check latest Workbench version
+        id: version
+        shell: bash -euo pipefail {0}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LATEST_RAW="$(curl -fsSL https://workbench-cli.oss-cn-hangzhou.aliyuncs.com/latest/VERSION | tr -d '[:space:]')"
+          LATEST="${LATEST_RAW#v}"
+
+          if [[ ! "${LATEST}" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "Unexpected latest version format: ${LATEST_RAW}" >&2
+            exit 1
+          fi
+
+          FORMULA_CONTENT="$(gh api "/repos/${GITHUB_REPOSITORY}/contents/Formula/workbench.rb?ref=main" -H "Accept: application/vnd.github.raw")"
+          CURRENT="$(awk -F'"' '/^[[:space:]]*version "/ { print $2; exit }' <<< "${FORMULA_CONTENT}")"
+
+          echo "Current version: ${CURRENT}"
+          echo "Latest version:  ${LATEST}"
+
+          if [[ "${CURRENT}" == "${LATEST}" ]]; then
+            echo "needs_update=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "needs_update=true" >> "${GITHUB_OUTPUT}"
+            echo "version=${LATEST}" >> "${GITHUB_OUTPUT}"
+          fi
+
+  # 第二阶段：仅当上游发布新版本时运行，在 macOS 上更新 Formula、全套验证后用 API 提交
+  update:
+    needs: check
+    if: needs.check.outputs.needs_update == 'true'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      # 初始化 Homebrew 环境，并将当前仓库检出到 Homebrew 的 Taps 目录
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@main
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # 缓存 Homebrew 校验工具所需的 RubyGems（如 RuboCop）
+      - name: Cache Homebrew Bundler RubyGems
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.set-up-homebrew.outputs.gems-path }}
+          key: ${{ runner.os }}-rubygems-${{ steps.set-up-homebrew.outputs.gems-hash }}
+          restore-keys: ${{ runner.os }}-rubygems-
+
+      # 拉取新版本 checksums.sha256，原地更新 Formula 并完成 style / audit / install / test 验证
+      - name: Update and verify formula
+        shell: bash -euo pipefail {0}
+        env:
+          NEW_VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          TAP_NAME="${GITHUB_REPOSITORY%%/*}/${GITHUB_REPOSITORY#*/homebrew-}"
+          TAP_PATH="$(brew --repository)/Library/Taps/${GITHUB_REPOSITORY}"
+          FORMULA_PATH="${TAP_PATH}/Formula/workbench.rb"
+          CHECKSUMS_URL="https://workbench-cli.oss-cn-hangzhou.aliyuncs.com/releases/v${NEW_VERSION}/checksums.sha256"
+
+          CHECKSUMS="$(curl -fsSL "${CHECKSUMS_URL}")"
+
+          extract_sha() {
+            local archive="$1"
+            local sha
+            sha="$(awk -v file="${archive}" '$2 == file { print $1 }' <<< "${CHECKSUMS}")"
+            if [[ ! "${sha}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Invalid or missing sha256 for ${archive}: ${sha}" >&2
+              exit 1
+            fi
+            printf '%s' "${sha}"
+          }
+
+          DARWIN_ARM64_SHA="$(extract_sha "workbench-darwin-arm64.tar.gz")"
+          DARWIN_AMD64_SHA="$(extract_sha "workbench-darwin-amd64.tar.gz")"
+          LINUX_ARM64_SHA="$(extract_sha "workbench-linux-arm64.tar.gz")"
+          LINUX_AMD64_SHA="$(extract_sha "workbench-linux-amd64.tar.gz")"
+
+          NEW_VERSION="${NEW_VERSION}" \
+          DARWIN_ARM64_SHA="${DARWIN_ARM64_SHA}" \
+          DARWIN_AMD64_SHA="${DARWIN_AMD64_SHA}" \
+          LINUX_ARM64_SHA="${LINUX_ARM64_SHA}" \
+          LINUX_AMD64_SHA="${LINUX_AMD64_SHA}" \
+          ruby -e '
+            path = ARGV[0]
+            ver = ENV.fetch("NEW_VERSION")
+            content = File.read(path)
+            raise "Failed to update version" unless content.sub!(/^(\s*version\s+)"[^"]+"/, "\\1\"#{ver}\"")
+            raise "Failed to update release URLs" unless content.gsub!(%r{/releases/v[^/]+/}, "/releases/v#{ver}/")
+            {
+              "workbench-darwin-arm64.tar.gz" => ENV.fetch("DARWIN_ARM64_SHA"),
+              "workbench-darwin-amd64.tar.gz" => ENV.fetch("DARWIN_AMD64_SHA"),
+              "workbench-linux-arm64.tar.gz"  => ENV.fetch("LINUX_ARM64_SHA"),
+              "workbench-linux-amd64.tar.gz"  => ENV.fetch("LINUX_AMD64_SHA"),
+            }.each do |archive, sha|
+              updated = content.sub!(/(#{Regexp.escape(archive)}"\n\s*sha256\s+)"[0-9a-f]{64}"/, "\\1\"#{sha}\"")
+              raise "Failed to update sha256 for #{archive}" unless updated
+            end
+            File.write(path, content)
+          ' "${FORMULA_PATH}"
+
+          # 在提交前完成完整校验与实装测试，确保机器人提交的每个版本都可用
+          brew trust "${TAP_NAME}" || true
+          brew style --display-cop-names "${TAP_NAME}"
+          brew audit --strict --tap="${TAP_NAME}"
+          brew install "${TAP_NAME}/workbench"
+          brew test "${TAP_NAME}/workbench"
+
+      # 通过 GitHub REST Contents API 提交：归属 github-actions[bot] 且自动获得原生 Verified 签名徽章
+      - name: Commit updated formula via GitHub API
+        shell: bash -euo pipefail {0}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          TAP_PATH="$(brew --repository)/Library/Taps/${GITHUB_REPOSITORY}"
+          FORMULA_PATH="${TAP_PATH}/Formula/workbench.rb"
+
+          FILE_SHA="$(gh api "/repos/${GITHUB_REPOSITORY}/contents/Formula/workbench.rb?ref=main" --jq '.sha')"
+          CONTENT_B64="$(base64 < "${FORMULA_PATH}" | tr -d '\n')"
+
+          gh api --method PUT "/repos/${GITHUB_REPOSITORY}/contents/Formula/workbench.rb" \
+            -f message="chore(formula): bump workbench to ${NEW_VERSION}" \
+            -f content="${CONTENT_B64}" \
+            -f branch="main" \
+            -f sha="${FILE_SHA}"
