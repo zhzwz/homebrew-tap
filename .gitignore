@@ -1,0 +1,4 @@
+.DS_Store
+*.bottle.*
+.idea/
+.vscode/
